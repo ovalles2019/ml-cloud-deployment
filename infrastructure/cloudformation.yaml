@@ -1,0 +1,314 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: 'AI/ML Spam Detection Infrastructure - CloudFormation Template'
+
+Parameters:
+  Environment:
+    Type: String
+    Default: 'dev'
+    Description: 'Environment name (dev, staging, prod)'
+    AllowedValues: ['dev', 'staging', 'prod']
+  
+  ModelBucketName:
+    Type: String
+    Default: 'spam-detection-models'
+    Description: 'S3 bucket name for storing ML models'
+  
+  LambdaTimeout:
+    Type: Number
+    Default: 30
+    Description: 'Lambda function timeout in seconds'
+    MinValue: 3
+    MaxValue: 900
+
+Resources:
+  # S3 Bucket for ML Models
+  ModelBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub '${ModelBucketName}-${Environment}-${AWS::AccountId}'
+      VersioningConfiguration:
+        Status: Enabled
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      LifecycleConfiguration:
+        Rules:
+          - Id: DeleteOldVersions
+            Status: Enabled
+            NoncurrentVersionExpiration:
+              NoncurrentDays: 30
+
+  # IAM Role for Lambda
+  LambdaExecutionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub 'SpamDetectorLambdaRole-${Environment}'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+        - arn:aws:iam::aws:policy/AmazonS3ReadOnlyAccess
+        - arn:aws:iam::aws:policy/CloudWatchLogsFullAccess
+      Policies:
+        - PolicyName: LambdaCustomPolicy
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - s3:GetObject
+                  - s3:PutObject
+                  - s3:DeleteObject
+                Resource: !Sub '${ModelBucket}/*'
+              - Effect: Allow
+                Action:
+                  - logs:CreateLogGroup
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource: '*'
+
+  # Lambda Function for ML Inference
+  SpamDetectorLambda:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub 'spam-detector-${Environment}'
+      Runtime: python3.9
+      Handler: lambda_function.lambda_handler
+      Role: !GetAtt LambdaExecutionRole.Arn
+      Code:
+        ZipFile: |
+          import json
+          import boto3
+          import os
+          import tempfile
+          import joblib
+          from sklearn.feature_extraction.text import TfidfVectorizer
+          from sklearn.ensemble import RandomForestClassifier
+          
+          # Global variables for model
+          model = None
+          
+          def load_model():
+              global model
+              if model is None:
+                  s3 = boto3.client('s3')
+                  bucket = os.environ['MODEL_BUCKET']
+                  model_key = os.environ['MODEL_KEY']
+                  
+                  # Download model from S3
+                  with tempfile.NamedTemporaryFile() as tmp_file:
+                      s3.download_file(bucket, model_key, tmp_file.name)
+                      model = joblib.load(tmp_file.name)
+              return model
+          
+          def lambda_handler(event, context):
+              try:
+                  # Load model
+                  model = load_model()
+                  
+                  # Parse request
+                  body = json.loads(event.get('body', '{}'))
+                  messages = body.get('messages', [])
+                  
+                  if not messages:
+                      return {
+                          'statusCode': 400,
+                          'body': json.dumps({'error': 'No messages provided'})
+                      }
+                  
+                  # Make predictions
+                  predictions = model.predict(messages)
+                  probabilities = model.predict_proba(messages)
+                  
+                  # Format results
+                  results = []
+                  for msg, pred, prob in zip(messages, predictions, probabilities):
+                      results.append({
+                          'message': msg,
+                          'prediction': 'spam' if pred == 1 else 'ham',
+                          'confidence': float(max(prob)),
+                          'probabilities': {
+                              'ham': float(prob[0]),
+                              'spam': float(prob[1])
+                          }
+                      })
+                  
+                  return {
+                      'statusCode': 200,
+                      'headers': {
+                          'Content-Type': 'application/json',
+                          'Access-Control-Allow-Origin': '*'
+                      },
+                      'body': json.dumps({
+                          'predictions': results,
+                          'timestamp': context.get_remaining_time_in_millis()
+                      })
+                  }
+                  
+              except Exception as e:
+                  return {
+                      'statusCode': 500,
+                      'body': json.dumps({'error': str(e)})
+                  }
+      
+      Timeout: !Ref LambdaTimeout
+      MemorySize: 1024
+      Environment:
+        Variables:
+          MODEL_BUCKET: !Ref ModelBucket
+          MODEL_KEY: 'models/spam_detector.pkl'
+          ENVIRONMENT: !Ref Environment
+      Tags:
+        - Key: Environment
+          Value: !Ref Environment
+        - Key: Project
+          Value: 'SpamDetector'
+
+  # API Gateway
+  ApiGateway:
+    Type: AWS::ApiGateway::RestApi
+    Properties:
+      Name: !Sub 'SpamDetectorAPI-${Environment}'
+      Description: 'API Gateway for Spam Detection ML Model'
+      EndpointConfiguration:
+        Types:
+          - REGIONAL
+
+  # API Gateway Resource
+  ApiResource:
+    Type: AWS::ApiGateway::Resource
+    Properties:
+      RestApiId: !Ref ApiGateway
+      ParentId: !GetAtt ApiGateway.RootResourceId
+      PathPart: 'predict'
+
+  # API Gateway Method
+  ApiMethod:
+    Type: AWS::ApiGateway::Method
+    Properties:
+      RestApiId: !Ref ApiGateway
+      ResourceId: !Ref ApiResource
+      HttpMethod: POST
+      AuthorizationType: NONE
+      Integration:
+        Type: AWS_PROXY
+        IntegrationHttpMethod: POST
+        Uri: !Sub 'arn:aws:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${SpamDetectorLambda.Arn}/invocations'
+      RequestParameters:
+        method.request.header.Content-Type: true
+
+  # Lambda Permission for API Gateway
+  LambdaPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref SpamDetectorLambda
+      Action: lambda:InvokeFunction
+      Principal: apigateway.amazonaws.com
+      SourceArn: !Sub 'arn:aws:execute-api:${AWS::Region}:${AWS::AccountId}:${ApiGateway}/*/*'
+
+  # API Gateway Deployment
+  ApiDeployment:
+    Type: AWS::ApiGateway::Deployment
+    DependsOn: ApiMethod
+    Properties:
+      RestApiId: !Ref ApiGateway
+      StageName: !Ref Environment
+
+  # CloudWatch Dashboard
+  CloudWatchDashboard:
+    Type: AWS::CloudWatch::Dashboard
+    Properties:
+      DashboardName: !Sub 'SpamDetector-${Environment}'
+      DashboardBody: !Sub |
+        {
+          "widgets": [
+            {
+              "type": "metric",
+              "x": 0,
+              "y": 0,
+              "width": 12,
+              "height": 6,
+              "properties": {
+                "metrics": [
+                  ["AWS/Lambda", "Invocations", "FunctionName", "${SpamDetectorLambda}"],
+                  [".", "Errors", ".", "."],
+                  [".", "Duration", ".", "."]
+                ],
+                "view": "timeSeries",
+                "stacked": false,
+                "region": "${AWS::Region}",
+                "title": "Lambda Function Metrics"
+              }
+            },
+            {
+              "type": "metric",
+              "x": 12,
+              "y": 0,
+              "width": 12,
+              "height": 6,
+              "properties": {
+                "metrics": [
+                  ["AWS/ApiGateway", "Count", "ApiName", "${ApiGateway}"],
+                  [".", "4XXError", ".", "."],
+                  [".", "5XXError", ".", "."]
+                ],
+                "view": "timeSeries",
+                "stacked": false,
+                "region": "${AWS::Region}",
+                "title": "API Gateway Metrics"
+              }
+            }
+          ]
+        }
+
+  # S3 Bucket Policy
+  ModelBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref ModelBucket
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              AWS: !GetAtt LambdaExecutionRole.Arn
+            Action:
+              - s3:GetObject
+              - s3:PutObject
+            Resource: !Sub '${ModelBucket}/*'
+
+Outputs:
+  ApiGatewayUrl:
+    Description: 'API Gateway endpoint URL'
+    Value: !Sub 'https://${ApiGateway}.execute-api.${AWS::Region}.amazonaws.com/${Environment}/predict'
+    Export:
+      Name: !Sub '${AWS::StackName}-ApiUrl'
+  
+  ModelBucketName:
+    Description: 'S3 bucket name for ML models'
+    Value: !Ref ModelBucket
+    Export:
+      Name: !Sub '${AWS::StackName}-ModelBucket'
+  
+  LambdaFunctionArn:
+    Description: 'Lambda function ARN'
+    Value: !GetAtt SpamDetectorLambda.Arn
+    Export:
+      Name: !Sub '${AWS::StackName}-LambdaArn'
+  
+  CloudWatchDashboardName:
+    Description: 'CloudWatch dashboard name'
+    Value: !Ref CloudWatchDashboard
+    Export:
+      Name: !Sub '${AWS::StackName}-Dashboard' 
